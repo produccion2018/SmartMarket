@@ -28,6 +28,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { money } from "@/lib/format";
 import { CATEGORIES, LOW_STOCK_THRESHOLD, type Product } from "@/data/products";
+import { isTour, startTour, type TourCursor, type TourStep } from "@/lib/tour-cursor";
 import {
   checkout as checkoutApi,
   findByBarcode,
@@ -90,45 +91,27 @@ function LiveClock() {
 }
 
 /* ───────── Recorrido automático (?tour=1, lo usa el portfolio) ─────────
-   Ejecuta un paso cada `interval` ms. Si el usuario hace clic, scroll o toca la
-   pantalla, se pausa y retoma solo después de unos segundos sin actividad. */
-function useDemoTour(steps: Array<() => void>, interval = 2600, startDelay = 2900) {
+   Un cursor fantasma usa la caja: elige categorías, hace volar productos al
+   ticket, escanea un código, busca, aplica descuento y cambia la forma de pago.
+   Si el usuario hace clic, scroll o toca la pantalla, se pausa y retoma solo. */
+function useDemoTour(steps: TourStep[]) {
   const [active, setActive] = useState(false);
-  const stepsRef = useRef(steps);
-  stepsRef.current = steps;
-
   useEffect(() => {
-    if (!new URLSearchParams(window.location.search).has("tour")) return;
+    if (!isTour()) return;
     setActive(true);
-    let i = 0;
-    let paused = false;
-    let idle = 0;
-    let timer = 0;
-    const onUser = () => {
-      paused = true;
-      window.clearTimeout(idle);
-      idle = window.setTimeout(() => (paused = false), 9000);
-    };
-    const evs = ["wheel", "touchstart", "mousedown", "keydown"] as const;
-    evs.forEach((e) => window.addEventListener(e, onUser, { passive: true }));
-    const start = window.setTimeout(() => {
-      timer = window.setInterval(() => {
-        if (paused) return;
-        const list = stepsRef.current;
-        list[i % list.length]?.();
-        i++;
-      }, interval);
-    }, startDelay);
-    return () => {
-      window.clearTimeout(start);
-      window.clearInterval(timer);
-      window.clearTimeout(idle);
-      evs.forEach((e) => window.removeEventListener(e, onUser));
-    };
-  }, [interval, startDelay]);
-
+    return startTour(steps, { gap: 700, startDelay: 2600 });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   return active;
 }
+
+const btnWith = (text: string, scope: ParentNode = document) =>
+  [...scope.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")].find((b) =>
+    b.textContent?.includes(text),
+  );
+const productCard = (n = 0) =>
+  document.querySelectorAll<HTMLButtonElement>("button.sm-card:not(:disabled)")[n];
+const ticket = () => document.querySelector<HTMLElement>('[data-tour="ticket"]');
 
 function CajaPage() {
   const queryClient = useQueryClient();
@@ -163,40 +146,47 @@ function CajaPage() {
   const total = subtotal - discountAmount;
   const units = cart.reduce((acc, i) => acc + i.qty, 0);
 
-  // Pasos del recorrido automático: filtra, escanea, agrega y cambia forma de pago.
-  const pick = (cat: string, n = 0) =>
-    products.filter((p) => p.stock > 0 && (cat === "todas" || p.category === cat))[n];
-  const tourAdd = (cat: string, n = 0) => {
-    const p = pick(cat, n);
-    if (p) addToCart(p);
+  // Pasos del recorrido automático: el cursor usa la caja como lo haría un cajero.
+  const flyToTicket = async (c: TourCursor, n = 0) => {
+    const card = productCard(n);
+    if (card) await c.drag(card, ticket(), () => card.click());
   };
-  const tourScan = () => {
-    const p = pick("todas", 3);
-    if (!p) return;
-    setBarcode(p.barcode);
-    window.setTimeout(() => {
-      addToCart(p);
-      toast.success(`${p.name} agregado`, { description: "Escaneado con lector" });
-      setBarcode("");
-    }, 900);
-  };
+  const barcodeSel = 'input[placeholder^="Escanear"]';
+  const searchSel = 'input[placeholder="Buscar producto"]';
   const touring = useDemoTour([
-    () => setCategory("Bebidas"),
-    () => tourAdd("Bebidas"),
-    () => tourAdd("Bebidas", 1),
-    () => setCategory("Almacén"),
-    () => tourAdd("Almacén"),
-    () => tourScan(),
-    () => setPaymentMethod("debito"),
-    () => setCategory("Panadería"),
-    () => tourAdd("Panadería"),
-    () => tourAdd("Panadería"),
-    () => setPaymentMethod("qr"),
-    () => setCategory("Limpieza"),
-    () => {
+    (c) => c.click(btnWith("Bebidas")),
+    (c) => flyToTicket(c, 0),
+    (c) => flyToTicket(c, 1),
+    (c) => c.click(btnWith("Almacén")),
+    (c) => flyToTicket(c, 0),
+    async (c) => {
+      const p = products.find((x) => x.stock > 0 && x.category === "Frescos") ?? products[3];
+      if (!p) return;
+      await c.type(barcodeSel, p.barcode, 45);
+      await c.wait(300);
+      await c.click(btnWith("Agregar"));
+    },
+    async (c) => {
+      await c.click(btnWith("Todas"));
+      await c.type(searchSel, "pan", 120);
+      await c.wait(700);
+      await flyToTicket(c, 0);
+      c.clear(searchSel);
+    },
+    async (c) => {
+      const plus = document.querySelectorAll<HTMLElement>('[data-tour="ticket"] li button')[1];
+      await c.click(plus);
+    },
+    (c) => c.click(btnWith("10%")),
+    (c) => c.click(btnWith("Débito")),
+    (c) => c.click(btnWith("QR")),
+    async (c) => {
+      await c.point(btnWith("Cobrar"), 1200);
+      await c.click(btnWith("Sin desc."));
+      await c.click(btnWith("Efectivo"));
       setCart([]);
       setCategory("todas");
-      setPaymentMethod("efectivo");
+      await c.wait(800);
     },
   ]);
 
@@ -454,7 +444,7 @@ function CajaPage() {
         </section>
 
         {/* ---------------- Carrito / cobro ---------------- */}
-        <aside className="sm-rise lg:sticky lg:top-6 lg:h-fit" style={d(3)}>
+        <aside data-tour="ticket" className="sm-rise lg:sticky lg:top-6 lg:h-fit" style={d(3)}>
           <div className="sm-receipt flex flex-col overflow-hidden rounded-t-3xl border border-border bg-card shadow-panel">
             <div className="relative flex items-center justify-between overflow-hidden bg-gradient-to-r from-panel to-primary px-5 py-4 text-panel-foreground">
               <div className="pointer-events-none absolute -top-10 right-10 h-24 w-24 rounded-full bg-accent/25 blur-2xl" />
